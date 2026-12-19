@@ -89,13 +89,7 @@ export function MarkdownPreview() {
   const viewMode = useUiStore((state) => state.viewMode)
   const bodyRef = useRef<HTMLElement | null>(null)
 
-  /**
-   * 已授权的图片：键是 `Vault 根 + 相对路径`（换 Vault 后旧条目不会被误用），值是 asset URL。
-   *
-   * 它现在**只是缓存**（"这张图已经授权过"）：不再参与 HTML 的计算 ——
-   * 参考点一：把 assetUrls 放进 imageEnv 的依赖，等于每批授权都重算整篇 HTML；
-   * 参考点二：正文里的 `<img>` 由补图流程就地换上去，那时已经没有 markdown 令牌了。
-   */
+  /** 已授权的图片（Vault 根 + 相对路径 → URL），仅用于就地补图，不触发 Markdown 重算。 */
   const [assetUrls, setAssetUrls] = useState<ReadonlyMap<string, string>>(() => new Map())
   /** 正在请求中的键：避免同一张图在多次渲染之间重复请求。 */
   const pendingAssetsRef = useRef<Set<string>>(new Set())
