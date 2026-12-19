@@ -93,6 +93,14 @@ describe('本地图片（asset: 协议，ADR-0007）', () => {
     expect(html).toContain('asset://localhost/%E5%9B%BE.png')
   })
 
+  it('新 mimenote 协议能通过渲染与净化', () => {
+    const html = renderMarkdown(source, {
+      resolveImage: () => ({ kind: 'ready', url: 'mimenote://localhost/%E5%9B%BE.png' }),
+    })
+    expect(html).toContain('mimenote://localhost/%E5%9B%BE.png')
+    expect(html).toContain('<img')
+  })
+
   it('解析器给出可疑 scheme 时不渲染 img（渲染层只认白名单）', () => {
     const html = renderMarkdown('![x](图.png)', {
       resolveImage: () => ({ kind: 'ready', url: 'javascript:alert(1)' }),
