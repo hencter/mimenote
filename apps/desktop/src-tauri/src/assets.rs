@@ -723,4 +723,105 @@ mod tests {
             assert!(!json.contains(snake), "不该出现 snake_case {snake}：{json}");
         }
     }
+    // -- 自定义协议真实读取边界（不仅是 IPC 授权返回值） ----------------------
+
+    fn select_test_vault(state: &AppState, root: mn_core::VaultRoot) {
+        let options = mn_core::scanner::ScanOptions::default();
+        let report = mn_core::scanner::scan(root.path(), &options).unwrap();
+        state.set_vault(crate::state::VaultCtx::new(root, options, report));
+    }
+
+    fn image_get(state: &AppState, absolute_path: &str) -> Response<Vec<u8>> {
+        let escaped = percent_encoding::utf8_percent_encode(
+            absolute_path,
+            percent_encoding::NON_ALPHANUMERIC,
+        );
+        serve_image(state, &format!("/{escaped}"), true)
+    }
+
+    #[test]
+    fn a_granted_image_cannot_be_read_after_vault_switch_or_close() {
+        let (a, root_a) = temp_vault();
+        let (b, root_b) = temp_vault();
+        write_file(a.path(), "pic.png", b"image A");
+        write_file(b.path(), "pic.png", b"image B");
+        let absolute_a = mn_core::path_guard::display_path(
+            &root_a.resolve_existing("pic.png").unwrap(),
+        );
+        let state = AppState::default();
+
+        select_test_vault(&state, root_a.clone());
+        assert_eq!(image_get(&state, &absolute_a).status(), StatusCode::NOT_FOUND);
+        assert!(state.grant_asset(state.session(), absolute_a.clone(), "pic.png".into()));
+        let response = image_get(&state, &absolute_a);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.body(), b"image A");
+        assert_eq!(response.headers()["Content-Type"], "image/png");
+
+        select_test_vault(&state, root_b);
+        assert_eq!(image_get(&state, &absolute_a).status(), StatusCode::NOT_FOUND);
+        select_test_vault(&state, root_a);
+        assert_eq!(image_get(&state, &absolute_a).status(), StatusCode::NOT_FOUND);
+        assert!(state.grant_asset(state.session(), absolute_a.clone(), "pic.png".into()));
+        state.clear_vault();
+        assert_eq!(image_get(&state, &absolute_a).status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn a_granted_image_rejects_symlink_replacement_before_reading() {
+        let (dir, root) = temp_vault();
+        let outside = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "pic.png", b"safe");
+        std::fs::write(outside.path().join("secret.png"), b"NOT SAFE").unwrap();
+        let absolute = mn_core::path_guard::display_path(
+            &root.resolve_existing("pic.png").unwrap(),
+        );
+        let state = AppState::default();
+        select_test_vault(&state, root);
+        assert!(state.grant_asset(state.session(), absolute.clone(), "pic.png".into()));
+        assert_eq!(image_get(&state, &absolute).body(), b"safe");
+
+        std::fs::remove_file(dir.path().join("pic.png")).unwrap();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(
+            outside.path().join("secret.png"),
+            dir.path().join("pic.png"),
+        )
+        .is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(
+            outside.path().join("secret.png"),
+            dir.path().join("pic.png"),
+        )
+        .is_ok();
+        if !linked {
+            eprintln!("环境不允许创建 symlink：此子场景未验证");
+            return;
+        }
+        let response = image_get(&state, &absolute);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(response.body().is_empty());
+    }
+
+    #[test]
+    fn asset_protocol_rejects_ungranted_files_and_non_get() {
+        let (dir, root) = temp_vault();
+        write_file(dir.path(), "pic.png", b"ok");
+        write_file(dir.path(), "secret.txt", b"secret");
+        let absolute = mn_core::path_guard::display_path(
+            &root.resolve_existing("pic.png").unwrap(),
+        );
+        let secret = mn_core::path_guard::display_path(
+            &root.resolve_existing("secret.txt").unwrap(),
+        );
+        let state = AppState::default();
+        select_test_vault(&state, root);
+        assert!(state.grant_asset(state.session(), absolute.clone(), "pic.png".into()));
+        assert_eq!(image_get(&state, &secret).status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            serve_image(&state, &format!("/{absolute}"), false).status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+    }
+
 }
