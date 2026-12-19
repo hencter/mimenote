@@ -181,6 +181,9 @@ pub struct AppState {
     /// 每次打开、重扫提交或关闭都加一。在途的写和索引构建带着打开时的值，
     /// 提交前对不上就丢掉 —— 根路径相同不能区分"同库的上一轮"。
     session: AtomicU64,
+    /// 逐文件图片授权：绝对路径（与前端 URL 解码后一致）→ (会话代际, Vault 相对路径)。
+    /// 只在当前 Vault 会话有效，不能由 URL 直接取得任意磁盘文件。
+    asset_grants: Mutex<HashMap<String, (u64, String)>>,
     write_lock: Mutex<()>,
     /// 命令行指定的 Vault（`mimenote.exe <目录>`），供前端启动时自动打开。
     startup_vault: Option<String>,
@@ -286,6 +289,50 @@ impl AppState {
 
     fn bump_session(&self) {
         self.session.fetch_add(1, Ordering::AcqRel);
+        // Tauri 内置 asset scope 不支持可恢复的撤销：这里自己管理逐文件授权，
+        // 每次切换、重扫、关闭都同步清空，旧 URL 立即无效。
+        self.asset_grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// 只给**当前**会话增加图片授权。后台路径解析返回时可能已经换库。
+    pub(crate) fn grant_asset(
+        &self,
+        expected_session: u64,
+        absolute_path: String,
+        rel_path: String,
+    ) -> bool {
+        let vault = self.vault.read().unwrap_or_else(|e| e.into_inner());
+        if vault.is_none() || self.session() != expected_session {
+            return false;
+        }
+        self.asset_grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(absolute_path, (expected_session, rel_path));
+        true
+    }
+
+    /// 图片协议实际读取时再次检查会话与授权；整个读取持有 Vault 读锁，
+    /// 防止读到一半时 Vault 已完成切换。闭包里仍须逐次检查磁盘路径与符号链接。
+    pub(crate) fn with_asset_grant<T>(
+        &self,
+        absolute_path: &str,
+        read: impl FnOnce(&VaultRoot, &str) -> T,
+    ) -> Option<T> {
+        let vault = self.vault.read().unwrap_or_else(|e| e.into_inner());
+        let ctx = vault.as_ref()?;
+        let rel_path = {
+            let grants = self.asset_grants.lock().unwrap_or_else(|e| e.into_inner());
+            let (session, rel_path) = grants.get(absolute_path)?;
+            if *session != self.session() {
+                return None;
+            }
+            rel_path.clone()
+        };
+        Some(read(&ctx.root, &rel_path))
     }
 
     /// 替换当前 Vault。
