@@ -240,7 +240,11 @@ const livePreviewPlugin = ViewPlugin.fromClass(
       // 条目表变了（新建/删除/改名/重扫）也要重算：图片解析依赖全库索引。
       this.disposers.push(
         useVaultStore.subscribe((state, previous) => {
-          if (state.info?.rootPath !== previous.info?.rootPath) {
+          // 同一根的重扫也会提升宿主会话代际，旧图片授权必须重新申请。
+          if (
+            state.info?.rootPath !== previous.info?.rootPath ||
+            (state.info !== previous.info && state.entries !== previous.entries)
+          ) {
             resetAssets()
             refreshLivePreview(this.view)
             return
