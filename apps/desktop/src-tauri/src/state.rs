@@ -347,8 +347,8 @@ impl AppState {
         let root = ctx.root.clone();
         {
             let _write = self.write_guard();
-            self.bump_session();
             let mut guard = self.vault.write().unwrap_or_else(|e| e.into_inner());
+            self.bump_session();
             *guard = Some(ctx);
         }
         self.sync_watcher(&root);
@@ -365,8 +365,8 @@ impl AppState {
             if self.session() != session {
                 false
             } else {
-                self.bump_session();
                 let mut guard = self.vault.write().unwrap_or_else(|e| e.into_inner());
+                self.bump_session();
                 *guard = Some(ctx);
                 true
             }
@@ -391,8 +391,8 @@ impl AppState {
         // join 在写锁外：监听线程不拿写锁，但拿着写锁 join 仍会拖住所有保存。
         self.stop_watcher();
         let _write = self.write_guard();
-        self.bump_session();
         let mut guard = self.vault.write().unwrap_or_else(|e| e.into_inner());
+        self.bump_session();
         *guard = None;
     }
 
