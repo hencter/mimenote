@@ -1,26 +1,27 @@
-//! 本地图片的读取授权（ADR-0007）。
+//! 本地图片的授权与读取（ADR-0007；Issue #35 安全修订）。
 //!
-//! 为什么不是"打开 Vault 时把整个目录加进 asset 作用域"：Tauri 的 asset 协议是拿**路径字符串**
-//! 去匹配作用域、然后直接 `File::open`（`tauri/src/protocol/asset.rs`，全程没有 canonicalize）。
-//! 于是 `allow_directory(root, true)` 的真实语义是"路径以 root 开头"——Vault 内一个指向外部的
-//! 符号链接会被跟随读出，这与"符号链接逃逸一律拦截"的既有姿态冲突。
+//! Tauri 内置 asset:// 作用域的逐文件授权只在加入 scope 时校验，换 Vault 时
+//! 无法可靠撤销；文件随后被替换为指向 Vault 外的符号链接，也没有再次路径校验。
+//! 因此预览改用 `mimenote:` 自定义协议：
+//! 1. 前端仍只把 Vault 相对路径交给 `asset_authorize`；
+//! 2. 宿主用 `resolve_existing` 校验，将绝对路径与相对路径绑定到当前会话；
+//! 3. 每个图片 GET 都由 `serve_image` 重新验证会话、授权、路径与符号链接，
+//!    切库、关闭及重扫时授权集合被清空。没有范围型全局权限。
 //!
-//! 所以这里改成**逐文件授权**：
-//! 1. 前端把「笔记 + 图片原始地址」解析成 Vault 相对路径（`domain/assets.ts` 只做字符串层面的拒绝）；
-//! 2. 宿主用 `mn_core::path_guard` 的 `resolve_existing` 把它解析成真实文件 —— 逐级检查符号链接、
-//!    拒绝越界、拒绝 Windows 保留名与 ADS；
-//! 3. 只有**通过校验的那一个文件**被加进 asset 作用域，前端再把它渲染成 `<img>`。
+//! 自定义协议由 Tauri 的异步 URI 处理器交给阻塞线程读取，最多一次 32 MiB；
+//! 目前不支持 Range/流式，真实 Windows/macOS WebView 验证是发布门槛。
+//! 静态路径重新校验仍不等于抵御恶意进程在校验与打开文件之间的极短 TOCTOU 竞争。
 //!
-//! 批量而不是逐张：一次 IPC 换一整篇笔记的图片，避免"每张图一次往返"。
-//!
-//! 本模块还提供**读字节**的变体 [`asset_read_base64`]（导出时把图片内嵌成 `data:` URL）：
-//! 路径校验与扩展名白名单与授权完全共用同一套代码，区别只在"返回绝对路径"还是"返回字节"。
+//! 导出用 `asset_read_base64` 与图片授权共用路径防护和扩展名白名单；
+//! 它有独立的单图/批次字节预算，并不经过 WebView 图片协议。
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State};
+use tauri::http::{Response, StatusCode};
+use tauri::State;
 
 use crate::error::IpcError;
 use crate::state::AppState;
@@ -30,6 +31,8 @@ use crate::state::AppState;
 /// 上限的意义是"一条笔记里塞了几千个图片路径"不会把一次 IPC 拖成秒级；超出的部分前端会在
 /// 下一次渲染里再请求（占位元素仍然在，不会丢内容）。
 const MAX_ASSETS_PER_REQUEST: usize = 256;
+/// 单次渲染读取上限，避免自定义协议一次性加载超大文件耗尽内存。
+const MAX_RENDER_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// 单张图片可以被内嵌进导出件的大小上限。
 ///
@@ -61,9 +64,67 @@ pub(crate) const ALLOWED_IMAGE_EXTENSIONS: &[&str] = &[
 pub struct AssetGrant {
     /// 图片的 Vault 相对路径（与请求里的写法一致）。
     pub rel_path: String,
-    /// 磁盘上的绝对路径（前端用 `convertFileSrc` 转成 asset URL）。
+    /// 磁盘上的绝对路径（前端用 `convertFileSrc(path, 'mimenote')` 生成私有 URL）。
     pub absolute_path: String,
     pub size_bytes: u64,
+}
+
+/// 自定义图片协议的 GET 入口：每次检查会话、授权与实际文件路径。
+/// `convertFileSrc(path, 'mimenote')` 保留 Tauri 原来的跨平台 URI 编码规则。
+pub(crate) fn serve_image(
+    state: &AppState,
+    encoded_path: &str,
+    is_get: bool,
+) -> Response<Vec<u8>> {
+    if !is_get {
+        return image_response(StatusCode::METHOD_NOT_ALLOWED, None, Vec::new());
+    }
+    let decoded = percent_encoding::percent_decode_str(encoded_path.trim_start_matches('/'))
+        .decode_utf8();
+    let Ok(absolute_path) = decoded else {
+        return image_response(StatusCode::NOT_FOUND, None, Vec::new());
+    };
+
+    // Vault 读锁一直持有到读取结束；旧授权和换成外部 symlink 的路径均不得放行。
+    let result = state
+        .with_asset_grant(absolute_path.as_ref(), |root, rel| {
+            let mime = image_mime(rel)?;
+            let resolved = root.resolve_existing(rel).ok()?;
+            if mn_core::path_guard::display_path(&resolved) != absolute_path.as_ref() {
+                return None;
+            }
+            let metadata = std::fs::metadata(&resolved).ok()?;
+            if !metadata.is_file() || metadata.len() > MAX_RENDER_IMAGE_BYTES {
+                return None;
+            }
+            // 不能先 read() 再查 len：文件可能在 metadata 之后突然增大。
+            // take() 给读取过程本身加硬上限，最多分配 MAX+1 字节。
+            let file = std::fs::File::open(&resolved).ok()?;
+            let mut bytes = Vec::with_capacity(metadata.len() as usize);
+            file.take(MAX_RENDER_IMAGE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            if bytes.len() as u64 > MAX_RENDER_IMAGE_BYTES {
+                return None;
+            }
+            Some((mime, bytes))
+        })
+        .flatten();
+    match result {
+        Some((mime, bytes)) => image_response(StatusCode::OK, Some(mime), bytes),
+        None => image_response(StatusCode::NOT_FOUND, None, Vec::new()),
+    }
+}
+
+fn image_response(status: StatusCode, mime: Option<&str>, body: Vec<u8>) -> Response<Vec<u8>> {
+    let mut builder = Response::builder()
+        .status(status)
+        .header("Cache-Control", "no-store")
+        .header("X-Content-Type-Options", "nosniff");
+    if let Some(mime) = mime {
+        builder = builder.header("Content-Type", mime);
+    }
+    builder.body(body).expect("静态图片响应头有效")
 }
 
 /// 为一批图片换取读取授权。
@@ -73,7 +134,6 @@ pub struct AssetGrant {
 /// 调用方把没返回的路径留在占位态即可。
 #[tauri::command]
 pub async fn asset_authorize(
-    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     rel_paths: Vec<String>,
 ) -> Result<Vec<AssetGrant>, IpcError> {
@@ -81,6 +141,7 @@ pub async fn asset_authorize(
         return Ok(Vec::new());
     }
 
+    let session = state.session();
     let root = state.vault_root()?;
     let requested: Vec<String> = rel_paths.into_iter().take(MAX_ASSETS_PER_REQUEST).collect();
     let requested_count = requested.len();
@@ -112,14 +173,14 @@ pub async fn asset_authorize(
 
     let mut grants = Vec::with_capacity(resolved.len());
     for (rel, absolute, size_bytes) in resolved {
-        // 只放行这一个文件；作用域内部出错时跳过它，不影响同批其它图片
-        if let Err(error) = app.asset_protocol_scope().allow_file(&absolute) {
-            log::warn!("图片加入 asset 作用域失败（{rel}）：{error}");
+        let displayed = mn_core::path_guard::display_path(&absolute);
+        // 路径校验在阻塞线程完成：旧会话不能重新给新 Vault 发授权。
+        if !state.grant_asset(session, displayed.clone(), rel.clone()) {
             continue;
         }
         grants.push(AssetGrant {
             rel_path: rel,
-            absolute_path: mn_core::path_guard::display_path(&absolute),
+            absolute_path: displayed,
             size_bytes,
         });
     }
@@ -668,4 +729,127 @@ mod tests {
             assert!(!json.contains(snake), "不该出现 snake_case {snake}：{json}");
         }
     }
+    // -- 自定义协议真实读取边界（不仅是 IPC 授权返回值） ----------------------
+
+    fn select_test_vault(state: &AppState, root: mn_core::VaultRoot) {
+        let options = mn_core::scanner::ScanOptions::default();
+        let report = mn_core::scanner::scan(root.path(), &options).unwrap();
+        state.set_vault(crate::state::VaultCtx::new(root, options, report));
+    }
+
+    fn image_get(state: &AppState, absolute_path: &str) -> Response<Vec<u8>> {
+        let escaped = percent_encoding::utf8_percent_encode(
+            absolute_path,
+            percent_encoding::NON_ALPHANUMERIC,
+        );
+        serve_image(state, &format!("/{escaped}"), true)
+    }
+
+    #[test]
+    fn a_granted_image_cannot_be_read_after_vault_switch_or_close() {
+        let (a, root_a) = temp_vault();
+        let (b, root_b) = temp_vault();
+        write_file(a.path(), "pic.png", b"image A");
+        write_file(b.path(), "pic.png", b"image B");
+        let absolute_a = mn_core::path_guard::display_path(
+            &root_a.resolve_existing("pic.png").unwrap(),
+        );
+        let state = AppState::default();
+
+        select_test_vault(&state, root_a.clone());
+        assert_eq!(image_get(&state, &absolute_a).status(), StatusCode::NOT_FOUND);
+        assert!(state.grant_asset(state.session(), absolute_a.clone(), "pic.png".into()));
+        let response = image_get(&state, &absolute_a);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.body(), b"image A");
+        assert_eq!(response.headers()["Content-Type"], "image/png");
+
+        select_test_vault(&state, root_b);
+        assert_eq!(image_get(&state, &absolute_a).status(), StatusCode::NOT_FOUND);
+        select_test_vault(&state, root_a);
+        assert_eq!(image_get(&state, &absolute_a).status(), StatusCode::NOT_FOUND);
+        assert!(state.grant_asset(state.session(), absolute_a.clone(), "pic.png".into()));
+        state.clear_vault();
+        assert_eq!(image_get(&state, &absolute_a).status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn same_vault_rescan_invalidates_the_old_image_grant() {
+        let (dir, root) = temp_vault();
+        write_file(dir.path(), "pic.png", b"before");
+        let absolute = mn_core::path_guard::display_path(
+            &root.resolve_existing("pic.png").unwrap(),
+        );
+        let state = AppState::default();
+        select_test_vault(&state, root.clone());
+        let old_session = state.session();
+        assert!(state.grant_asset(old_session, absolute.clone(), "pic.png".into()));
+        assert_eq!(image_get(&state, &absolute).status(), StatusCode::OK);
+
+        // 同一个路径的重扫仍然是新会话，旧请求不能直接沿用原绝对路径。
+        select_test_vault(&state, root);
+        assert_eq!(image_get(&state, &absolute).status(), StatusCode::NOT_FOUND);
+        assert!(!state.grant_asset(old_session, absolute.clone(), "pic.png".into()));
+
+        assert!(state.grant_asset(state.session(), absolute.clone(), "pic.png".into()));
+        assert_eq!(image_get(&state, &absolute).body().as_slice(), b"before");
+    }
+
+    #[test]
+    fn a_granted_image_rejects_symlink_replacement_before_reading() {
+        let (dir, root) = temp_vault();
+        let outside = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "pic.png", b"safe");
+        std::fs::write(outside.path().join("secret.png"), b"NOT SAFE").unwrap();
+        let absolute = mn_core::path_guard::display_path(
+            &root.resolve_existing("pic.png").unwrap(),
+        );
+        let state = AppState::default();
+        select_test_vault(&state, root);
+        assert!(state.grant_asset(state.session(), absolute.clone(), "pic.png".into()));
+        assert_eq!(image_get(&state, &absolute).body(), b"safe");
+
+        std::fs::remove_file(dir.path().join("pic.png")).unwrap();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(
+            outside.path().join("secret.png"),
+            dir.path().join("pic.png"),
+        )
+        .is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(
+            outside.path().join("secret.png"),
+            dir.path().join("pic.png"),
+        )
+        .is_ok();
+        if !linked {
+            eprintln!("环境不允许创建 symlink：此子场景未验证");
+            return;
+        }
+        let response = image_get(&state, &absolute);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(response.body().is_empty());
+    }
+
+    #[test]
+    fn asset_protocol_rejects_ungranted_files_and_non_get() {
+        let (dir, root) = temp_vault();
+        write_file(dir.path(), "pic.png", b"ok");
+        write_file(dir.path(), "secret.txt", b"secret");
+        let absolute = mn_core::path_guard::display_path(
+            &root.resolve_existing("pic.png").unwrap(),
+        );
+        let secret = mn_core::path_guard::display_path(
+            &root.resolve_existing("secret.txt").unwrap(),
+        );
+        let state = AppState::default();
+        select_test_vault(&state, root);
+        assert!(state.grant_asset(state.session(), absolute.clone(), "pic.png".into()));
+        assert_eq!(image_get(&state, &secret).status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            serve_image(&state, &format!("/{absolute}"), false).status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+    }
+
 }

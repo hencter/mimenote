@@ -5181,6 +5181,7 @@ dependencies = [
  "mn-core",
  "mn-index",
  "notify",
+ "percent-encoding",
  "serde",
  "serde_json",
  "tauri",

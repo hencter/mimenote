@@ -89,16 +89,12 @@ export function MarkdownPreview() {
   const viewMode = useUiStore((state) => state.viewMode)
   const bodyRef = useRef<HTMLElement | null>(null)
 
-  /**
-   * 已授权的图片：键是 `Vault 根 + 相对路径`（换 Vault 后旧条目不会被误用），值是 asset URL。
-   *
-   * 它现在**只是缓存**（"这张图已经授权过"）：不再参与 HTML 的计算 ——
-   * 参考点一：把 assetUrls 放进 imageEnv 的依赖，等于每批授权都重算整篇 HTML；
-   * 参考点二：正文里的 `<img>` 由补图流程就地换上去，那时已经没有 markdown 令牌了。
-   */
+  /** 已授权的图片（Vault 根 + 相对路径 → URL），仅用于就地补图，不触发 Markdown 重算。 */
   const [assetUrls, setAssetUrls] = useState<ReadonlyMap<string, string>>(() => new Map())
   /** 正在请求中的键：避免同一张图在多次渲染之间重复请求。 */
   const pendingAssetsRef = useRef<Set<string>>(new Set())
+  /** 旧的图片授权请求在换库或重扫后不能改写当前组件缓存。 */
+  const assetGenerationRef = useRef(0)
   /** 已请求过但失败/不存在的键：不再反复请求，就地留成终态占位。 */
   const deniedAssetsRef = useRef<Set<string>>(new Set())
   /**
@@ -118,12 +114,13 @@ export function MarkdownPreview() {
     null,
   )
 
-  // 换 Vault 就清空授权缓存与去重集合
+  // 换库与同库重扫都可能让宿主的会话授权失效。
   useEffect(() => {
+    assetGenerationRef.current++
     setAssetUrls(new Map())
     pendingAssetsRef.current = new Set()
     deniedAssetsRef.current = new Set()
-  }, [rootPath])
+  }, [rootPath, entries])
 
   const deferredText = useDeferredValue(text)
 
@@ -413,6 +410,7 @@ export function MarkdownPreview() {
 
     if (wanted.size === 0) return
     const batch = [...wanted]
+    const requestGeneration = assetGenerationRef.current
     for (const [key] of batch) pendingAssetsRef.current.add(key)
 
     void (async () => {
@@ -424,6 +422,7 @@ export function MarkdownPreview() {
         grants = []
       }
 
+      if (requestGeneration !== assetGenerationRef.current) return
       const granted = new Map<string, string>()
       for (const grant of grants) {
         granted.set(`${rootPath}\u0000${grant.relPath}`, convertAssetUrl(grant.absolutePath))

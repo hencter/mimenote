@@ -32,6 +32,8 @@ const listeners = new Set<() => void>()
 /** 待 flush 的登记（`rootPath` 一起记着，避免换 Vault 时把旧路径发出去）。 */
 let stagedRoot: string | null = null
 let staged = new Set<string>()
+/** 旧授权 IPC 结果不得在换库、同库重扫后重新写回已经清空的缓存。 */
+let generation = 0
 
 function keyOf(rootPath: string, rel: string): string {
   return `${rootPath}\u0000${rel}`
@@ -76,6 +78,7 @@ export function flushAssets(): void {
   const rootPath = stagedRoot
   if (rootPath === null || staged.size === 0) return
   const wanted = [...staged]
+  const requestGeneration = generation
   staged = new Set<string>()
 
   // 浏览器预览（`pnpm dev`）没有 asset 协议：直接记成 denied，装饰层渲染占位文本，
@@ -90,6 +93,7 @@ export function flushAssets(): void {
   void (async () => {
     try {
       const grants = await ipc.assetAuthorize(wanted)
+      if (requestGeneration !== generation) return
       const granted = new Map(grants.map((grant) => [grant.relPath, grant.absolutePath]))
       for (const rel of wanted) {
         const key = keyOf(rootPath, rel)
@@ -103,6 +107,7 @@ export function flushAssets(): void {
         urlToKey.set(url, key)
       }
     } catch {
+      if (requestGeneration !== generation) return
       // 授权失败（旧宿主没有这个命令、Vault 只读等）：永久回退占位，不刷屏报错
       for (const rel of wanted) cache.set(keyOf(rootPath, rel), { status: 'denied' })
     }
@@ -124,6 +129,7 @@ export function markAssetFailed(url: string): void {
 
 /** 清空缓存与登记（换 Vault、测试用）。 */
 export function resetAssets(): void {
+  generation++
   cache.clear()
   urlToKey.clear()
   staged = new Set<string>()

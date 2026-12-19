@@ -12,12 +12,12 @@ export const tauriAdapter: IpcAdapter = {
 }
 
 /**
- * 本地绝对路径 → asset 协议 URL（预览渲染本地图片用，见 ADR-0007）。
+ * 已授权的本地绝对路径 → mimenote 自定义协议 URL（见 ADR-0007 / Issue #35）。
  *
  * 放在这里而不是组件里：`@tauri-apps/api` 的依赖只允许出现在这一个文件中（既有约定），
- * 组件拿到的是"纯函数式"的 URL 转换，不关心协议细节（Windows 是 `http://asset.localhost/…`，
- * macOS/Linux 是 `asset://localhost/…`）。
+ * 组件只传已获授权的绝对路径：Windows 转为 `http://mimenote.localhost/…`，
+ * macOS/Linux 转为 `mimenote://localhost/…`。宿主在每次 GET 时重新校验。
  */
 export function convertAssetUrl(absolutePath: string): string {
-  return convertFileSrc(absolutePath)
+  return convertFileSrc(absolutePath, 'mimenote')
 }

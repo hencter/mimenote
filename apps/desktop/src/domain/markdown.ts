@@ -71,10 +71,10 @@ const PURIFY_CONFIG = {
     'loading',
     'decoding',
   ],
-  // 默认白名单里没有 `asset:`（macOS/Linux 上 asset URL 就是 `asset://…`）；不加这一条会出现
-  // "Windows 正常、macOS 图片全被净化掉"的平台差异（Windows 上是 http://asset.localhost）。
+  // macOS/Linux 的图片 URL 使用 `mimenote:`；必须显式允许该协议，否则会被净化掉。
+  // Windows 的 http://mimenote.localhost 仍走 http 允许分支。
   ALLOWED_URI_REGEXP:
-    /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|asset):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
+    /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|asset|mimenote):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
 }
 
 /**
