@@ -99,6 +99,8 @@ export function MarkdownPreview() {
   const [assetUrls, setAssetUrls] = useState<ReadonlyMap<string, string>>(() => new Map())
   /** 正在请求中的键：避免同一张图在多次渲染之间重复请求。 */
   const pendingAssetsRef = useRef<Set<string>>(new Set())
+  /** 旧的图片授权请求在换库或重扫后不能改写当前组件缓存。 */
+  const assetGenerationRef = useRef(0)
   /** 已请求过但失败/不存在的键：不再反复请求，就地留成终态占位。 */
   const deniedAssetsRef = useRef<Set<string>>(new Set())
   /**
@@ -118,12 +120,13 @@ export function MarkdownPreview() {
     null,
   )
 
-  // 换 Vault 就清空授权缓存与去重集合
+  // 换库与同库重扫都可能让宿主的会话授权失效。
   useEffect(() => {
+    assetGenerationRef.current++
     setAssetUrls(new Map())
     pendingAssetsRef.current = new Set()
     deniedAssetsRef.current = new Set()
-  }, [rootPath])
+  }, [rootPath, entries])
 
   const deferredText = useDeferredValue(text)
 
@@ -413,6 +416,7 @@ export function MarkdownPreview() {
 
     if (wanted.size === 0) return
     const batch = [...wanted]
+    const requestGeneration = assetGenerationRef.current
     for (const [key] of batch) pendingAssetsRef.current.add(key)
 
     void (async () => {
@@ -424,6 +428,7 @@ export function MarkdownPreview() {
         grants = []
       }
 
+      if (requestGeneration !== assetGenerationRef.current) return
       const granted = new Map<string, string>()
       for (const grant of grants) {
         granted.set(`${rootPath}\u0000${grant.relPath}`, convertAssetUrl(grant.absolutePath))
