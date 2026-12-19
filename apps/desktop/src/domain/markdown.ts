@@ -74,7 +74,7 @@ const PURIFY_CONFIG = {
   // macOS/Linux 的图片 URL 使用 `mimenote:`；必须显式允许该协议，否则会被净化掉。
   // Windows 的 http://mimenote.localhost 仍走 http 允许分支。
   ALLOWED_URI_REGEXP:
-    /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|mimenote):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
+    /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|asset|mimenote):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
 }
 
 /**
