@@ -774,6 +774,28 @@ mod tests {
     }
 
     #[test]
+    fn same_vault_rescan_invalidates_the_old_image_grant() {
+        let (dir, root) = temp_vault();
+        write_file(dir.path(), "pic.png", b"before");
+        let absolute = mn_core::path_guard::display_path(
+            &root.resolve_existing("pic.png").unwrap(),
+        );
+        let state = AppState::default();
+        select_test_vault(&state, root.clone());
+        let old_session = state.session();
+        assert!(state.grant_asset(old_session, absolute.clone(), "pic.png".into()));
+        assert_eq!(image_get(&state, &absolute).status(), StatusCode::OK);
+
+        // 同一个路径的重扫仍然是新会话，旧请求不能直接沿用原绝对路径。
+        select_test_vault(&state, root);
+        assert_eq!(image_get(&state, &absolute).status(), StatusCode::NOT_FOUND);
+        assert!(!state.grant_asset(old_session, absolute.clone(), "pic.png".into()));
+
+        assert!(state.grant_asset(state.session(), absolute.clone(), "pic.png".into()));
+        assert_eq!(image_get(&state, &absolute).body().as_slice(), b"before");
+    }
+
+    #[test]
     fn a_granted_image_rejects_symlink_replacement_before_reading() {
         let (dir, root) = temp_vault();
         let outside = tempfile::tempdir().unwrap();
