@@ -15,6 +15,7 @@
 //! 导出用 `asset_read_base64` 与图片授权共用路径防护和扩展名白名单；
 //! 它有独立的单图/批次字节预算，并不经过 WebView 图片协议。
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -96,7 +97,13 @@ pub(crate) fn serve_image(
             if !metadata.is_file() || metadata.len() > MAX_RENDER_IMAGE_BYTES {
                 return None;
             }
-            let bytes = std::fs::read(&resolved).ok()?;
+            // 不能先 read() 再查 len：文件可能在 metadata 之后突然增大。
+            // take() 给读取过程本身加硬上限，最多分配 MAX+1 字节。
+            let file = std::fs::File::open(&resolved).ok()?;
+            let mut bytes = Vec::with_capacity(metadata.len() as usize);
+            file.take(MAX_RENDER_IMAGE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
             if bytes.len() as u64 > MAX_RENDER_IMAGE_BYTES {
                 return None;
             }
