@@ -31,6 +31,16 @@ pub fn run() {
     let startup_vault = startup::resolve(&std::env::args().collect::<Vec<_>>());
 
     tauri::Builder::default()
+        // 与内置 asset:// 不同：每个图片 GET 都重新检查当前 Vault 的会话、授权和路径。
+        // 文件 IO 不在 WebView 线程执行；没有允许任意磁盘路径的全局 scope。
+        .register_asynchronous_uri_scheme_protocol("mimenote", |context, request, responder| {
+            let state = Arc::clone(context.app_handle().state::<Arc<AppState>>().inner());
+            let encoded_path = request.uri().path().to_owned();
+            let is_get = request.method() == tauri::http::Method::GET;
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(assets::serve_image(&state, &encoded_path, is_get));
+            });
+        })
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::new(AppState::with_startup_vault(
             startup_vault.path_for_frontend(),
