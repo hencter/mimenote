@@ -1,7 +1,32 @@
-# ADR-0007：本地图片通过 `asset:` 协议渲染，作用域按 Vault 动态注入
+# ADR-0007：本地图片协议（Issue #35 安全修订）
 
-- 状态：已采纳
-- 日期：M2
+- 状态：安全修订待验证（Draft PR；历史的内置 `asset:` 决策见下文）
+- 修订日期：2026-12-19
+
+## 安全修订：`mimenote:` 按读取逐次校验
+
+原方案通过 `asset_protocol_scope().allow_file` 授权，但授权后没有可靠的可恢复撤销；
+换库后旧 URL 仍可读，授权后把图片换成指向 Vault 外的符号链接也可能逃逸。
+Tauri 的 `forbid_file` 永久优先于 allow，不适合需要重新打开同一 Vault 的文件。
+
+修订为：禁用内置 asset 协议，注册异步 `mimenote:` URI 处理器；
+`asset_authorize` 只记录 `(当前会话, 绝对路径, 相对路径)`，保留原 IPC DTO。
+`convertFileSrc(path, 'mimenote')` 生成跨平台 URL；每个 GET 经宿主重新核查
+**会话未变化、路径确实曾获授权、扩展名白名单、`resolve_existing` 返回当前 Vault 内同一个文件**，
+才在阻塞线程读取字节。切库、关闭、同库重扫都撤销旧授权；前端缓存及异步旧回包一并失效。
+
+接口限流：单张图片最多 32 MiB，响应头 `Cache-Control: no-store`；
+大图降级为占位，不做 Range/流式，需实测这对滚动性能和 WebView 的影响。
+仍存在文件在路径复检与 `read` 之间被并发替换的极短 TOCTOU 窗口，
+强对抗场景需进一步采用与平台相关的安全文件句柄方案。
+
+**验收门槛**：Linux/Windows/macOS Rust 单测；真实 Windows/macOS Tauri
+`<img>` 加载、同 Vault 重扫、A→B→A 旧 URL、授权后符号链接替换，均须实际执行并留下日志。
+单测 PASS 不等于真实资产协议集成测试通过；未完成不得关闭 #35。
+
+---
+
+## 历史设计（修订前，供溯源）
 
 ## 背景
 
