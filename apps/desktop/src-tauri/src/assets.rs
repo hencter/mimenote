@@ -20,7 +20,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State};
+use tauri::http::{Response, StatusCode};
+use tauri::State;
 
 use crate::error::IpcError;
 use crate::state::AppState;
@@ -30,6 +31,8 @@ use crate::state::AppState;
 /// 上限的意义是"一条笔记里塞了几千个图片路径"不会把一次 IPC 拖成秒级；超出的部分前端会在
 /// 下一次渲染里再请求（占位元素仍然在，不会丢内容）。
 const MAX_ASSETS_PER_REQUEST: usize = 256;
+/// 单次渲染读取上限，避免自定义协议一次性加载超大文件耗尽内存。
+const MAX_RENDER_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// 单张图片可以被内嵌进导出件的大小上限。
 ///
@@ -66,6 +69,58 @@ pub struct AssetGrant {
     pub size_bytes: u64,
 }
 
+/// 自定义图片协议的 GET 入口：每次检查会话、授权与实际文件路径。
+/// `convertFileSrc(path, 'mimenote')` 保留 Tauri 原来的跨平台 URI 编码规则。
+pub(crate) fn serve_image(
+    state: &AppState,
+    encoded_path: &str,
+    is_get: bool,
+) -> Response<Vec<u8>> {
+    if !is_get {
+        return image_response(StatusCode::METHOD_NOT_ALLOWED, None, Vec::new());
+    }
+    let decoded = percent_encoding::percent_decode_str(encoded_path.trim_start_matches('/'))
+        .decode_utf8();
+    let Ok(absolute_path) = decoded else {
+        return image_response(StatusCode::NOT_FOUND, None, Vec::new());
+    };
+
+    // Vault 读锁一直持有到读取结束；旧授权和换成外部 symlink 的路径均不得放行。
+    let result = state
+        .with_asset_grant(absolute_path.as_ref(), |root, rel| {
+            let mime = image_mime(rel)?;
+            let resolved = root.resolve_existing(rel).ok()?;
+            if mn_core::path_guard::display_path(&resolved) != absolute_path.as_ref() {
+                return None;
+            }
+            let metadata = std::fs::metadata(&resolved).ok()?;
+            if !metadata.is_file() || metadata.len() > MAX_RENDER_IMAGE_BYTES {
+                return None;
+            }
+            let bytes = std::fs::read(&resolved).ok()?;
+            if bytes.len() as u64 > MAX_RENDER_IMAGE_BYTES {
+                return None;
+            }
+            Some((mime, bytes))
+        })
+        .flatten();
+    match result {
+        Some((mime, bytes)) => image_response(StatusCode::OK, Some(mime), bytes),
+        None => image_response(StatusCode::NOT_FOUND, None, Vec::new()),
+    }
+}
+
+fn image_response(status: StatusCode, mime: Option<&str>, body: Vec<u8>) -> Response<Vec<u8>> {
+    let mut builder = Response::builder()
+        .status(status)
+        .header("Cache-Control", "no-store")
+        .header("X-Content-Type-Options", "nosniff");
+    if let Some(mime) = mime {
+        builder = builder.header("Content-Type", mime);
+    }
+    builder.body(body).expect("静态图片响应头有效")
+}
+
 /// 为一批图片换取读取授权。
 ///
 /// 返回值**只包含通过校验的条目**：越界、符号链接逃逸、非图片扩展名、不存在或不是文件的路径
@@ -73,7 +128,6 @@ pub struct AssetGrant {
 /// 调用方把没返回的路径留在占位态即可。
 #[tauri::command]
 pub async fn asset_authorize(
-    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     rel_paths: Vec<String>,
 ) -> Result<Vec<AssetGrant>, IpcError> {
@@ -81,6 +135,7 @@ pub async fn asset_authorize(
         return Ok(Vec::new());
     }
 
+    let session = state.session();
     let root = state.vault_root()?;
     let requested: Vec<String> = rel_paths.into_iter().take(MAX_ASSETS_PER_REQUEST).collect();
     let requested_count = requested.len();
@@ -112,14 +167,14 @@ pub async fn asset_authorize(
 
     let mut grants = Vec::with_capacity(resolved.len());
     for (rel, absolute, size_bytes) in resolved {
-        // 只放行这一个文件；作用域内部出错时跳过它，不影响同批其它图片
-        if let Err(error) = app.asset_protocol_scope().allow_file(&absolute) {
-            log::warn!("图片加入 asset 作用域失败（{rel}）：{error}");
+        let displayed = mn_core::path_guard::display_path(&absolute);
+        // 路径校验在阻塞线程完成：旧会话不能重新给新 Vault 发授权。
+        if !state.grant_asset(session, displayed.clone(), rel.clone()) {
             continue;
         }
         grants.push(AssetGrant {
             rel_path: rel,
-            absolute_path: mn_core::path_guard::display_path(&absolute),
+            absolute_path: displayed,
             size_bytes,
         });
     }
