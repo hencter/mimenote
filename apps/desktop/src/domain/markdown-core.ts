@@ -274,7 +274,7 @@ function isOnlyImageContent(tokens: readonly { type: string; content: string }[]
  * 解析器是我们自己的代码（只会产出 asset URL），但仍然做一次白名单 —— 渲染层是安全边界，
  * 不该假设上游永远正确；不匹配就退回占位元素，绝不让可疑 URL 进到 `<img src>`。
  */
-const SAFE_IMAGE_URL = /^(?:https?:\/\/|asset:\/\/|blob:|data:image\/)/i
+const SAFE_IMAGE_URL = /^(?:https?:\/\/|mimenote:\/\/|blob:|data:image\/)/i
 
 /**
  * **不带 scheme** 的相对地址也放行（`assets/附件/图.png`、`../图.png`）。
