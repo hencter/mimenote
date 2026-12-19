@@ -1,20 +1,19 @@
-//! 本地图片的读取授权（ADR-0007）。
+//! 本地图片的授权与读取（ADR-0007；Issue #35 安全修订）。
 //!
-//! 为什么不是"打开 Vault 时把整个目录加进 asset 作用域"：Tauri 的 asset 协议是拿**路径字符串**
-//! 去匹配作用域、然后直接 `File::open`（`tauri/src/protocol/asset.rs`，全程没有 canonicalize）。
-//! 于是 `allow_directory(root, true)` 的真实语义是"路径以 root 开头"——Vault 内一个指向外部的
-//! 符号链接会被跟随读出，这与"符号链接逃逸一律拦截"的既有姿态冲突。
+//! Tauri 内置 asset:// 作用域的逐文件授权只在加入 scope 时校验，换 Vault 时
+//! 无法可靠撤销；文件随后被替换为指向 Vault 外的符号链接，也没有再次路径校验。
+//! 因此预览改用 `mimenote:` 自定义协议：
+//! 1. 前端仍只把 Vault 相对路径交给 `asset_authorize`；
+//! 2. 宿主用 `resolve_existing` 校验，将绝对路径与相对路径绑定到当前会话；
+//! 3. 每个图片 GET 都由 `serve_image` 重新验证会话、授权、路径与符号链接，
+//!    切库、关闭及重扫时授权集合被清空。没有范围型全局权限。
 //!
-//! 所以这里改成**逐文件授权**：
-//! 1. 前端把「笔记 + 图片原始地址」解析成 Vault 相对路径（`domain/assets.ts` 只做字符串层面的拒绝）；
-//! 2. 宿主用 `mn_core::path_guard` 的 `resolve_existing` 把它解析成真实文件 —— 逐级检查符号链接、
-//!    拒绝越界、拒绝 Windows 保留名与 ADS；
-//! 3. 只有**通过校验的那一个文件**被加进 asset 作用域，前端再把它渲染成 `<img>`。
+//! 自定义协议由 Tauri 的异步 URI 处理器交给阻塞线程读取，最多一次 32 MiB；
+//! 目前不支持 Range/流式，真实 Windows/macOS WebView 验证是发布门槛。
+//! 静态路径重新校验仍不等于抵御恶意进程在校验与打开文件之间的极短 TOCTOU 竞争。
 //!
-//! 批量而不是逐张：一次 IPC 换一整篇笔记的图片，避免"每张图一次往返"。
-//!
-//! 本模块还提供**读字节**的变体 [`asset_read_base64`]（导出时把图片内嵌成 `data:` URL）：
-//! 路径校验与扩展名白名单与授权完全共用同一套代码，区别只在"返回绝对路径"还是"返回字节"。
+//! 导出用 `asset_read_base64` 与图片授权共用路径防护和扩展名白名单；
+//! 它有独立的单图/批次字节预算，并不经过 WebView 图片协议。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -64,7 +63,7 @@ pub(crate) const ALLOWED_IMAGE_EXTENSIONS: &[&str] = &[
 pub struct AssetGrant {
     /// 图片的 Vault 相对路径（与请求里的写法一致）。
     pub rel_path: String,
-    /// 磁盘上的绝对路径（前端用 `convertFileSrc` 转成 asset URL）。
+    /// 磁盘上的绝对路径（前端用 `convertFileSrc(path, 'mimenote')` 生成私有 URL）。
     pub absolute_path: String,
     pub size_bytes: u64,
 }
