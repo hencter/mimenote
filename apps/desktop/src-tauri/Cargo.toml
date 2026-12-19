@@ -20,9 +20,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }
-# `protocol-asset` 是渲染本地图片的前提（ADR-0007）；作用域不写在配置里，
-# 而是打开 Vault 时按实际目录动态注入（用户选的任意目录，静态 scope 覆盖不到）
-tauri = { version = "2", features = ["protocol-asset"] }
+# 图片读取改由宿主自定义协议逐次校验 Vault 和符号链接（Issue #35）。
+# 禁用内置 asset scope：它的逐文件授权无法在换 Vault 时安全撤销。
+tauri = { version = "2" }
+percent-encoding = "2"
 tauri-plugin-dialog = "2"
 # 文件监听：Windows 上走 ReadDirectoryChangesW（理由与替代方案见 ADR-0016）
 notify = { workspace = true }
